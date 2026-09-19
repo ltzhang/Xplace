@@ -1,5 +1,8 @@
 #include "GRDatabase.h"
 
+#include <cstdio>
+#include <vector>
+
 #include "common/db/BsRouteInfo.h"
 #include "common/db/Cell.h"
 #include "common/db/Database.h"
@@ -1044,41 +1047,95 @@ std::vector<std::pair<std::string, double>> GRDatabase::reportGRNetLength() {
     return out;
 }
 
-void GRDatabase::writeGuides(std::string outputFile) {
-    constexpr int LLL = 500000000;
+// Bounded, checked, non-terminating guide writer (AUD-A33k-001).
+//
+// The previous implementation kept a 500 MB `static char s[]` in BSS, appended
+// into it with no remaining-capacity test, tested the overflow only AFTER a
+// whole net had been written, never checked fopen/fwrite/fclose, and called
+// exit(0) on both the out-of-boundary case and the overflow case -- killing
+// the embedded host past the caller's FLUTE fallback and, worse, reporting
+// SUCCESS while doing it.
+//
+// Now: one reusable heap buffer of a fixed working size, a capacity check
+// before EVERY append, checked IO on every call, and a bool result so
+// RouteForce can decline and let the host keep its interconnect estimate.
+bool GRDatabase::writeGuides(std::string outputFile) {
+    // Working buffer; flushed whenever the next append would not fit. Sized to
+    // amortize fwrite, not to hold the whole output.
+    constexpr size_t kBufferBytes = 4u << 20;  // 4 MiB
 
     logger.info("Writing guides to file %s", outputFile.c_str());
     FILE* file = fopen(outputFile.c_str(), "w");
+    if (file == nullptr) {
+        logger.error("Could not open route-guide file %s for writing", outputFile.c_str());
+        return false;
+    }
 
-    static char s[LLL];
-    char temp[10];
-    int cur = 0;
+    std::vector<char> buf(kBufferBytes);
+    size_t cur = 0;
+    bool io_ok = true;
+
+    auto flush = [&]() {
+        if (cur == 0) return;
+        if (fwrite(buf.data(), sizeof(char), cur, file) != cur) {
+            logger.error("Short write to route-guide file %s", outputFile.c_str());
+            io_ok = false;
+        }
+        cur = 0;
+    };
+    // Reserve room for `need` bytes; flushes first when they do not fit. `need`
+    // is always far below kBufferBytes (one guide line), so this cannot fail to
+    // make room.
+    auto reserve = [&](size_t need) {
+        if (cur + need > buf.size()) flush();
+        return io_ok && cur + need <= buf.size();
+    };
+    auto put = [&](char c) { buf[cur++] = c; };
+
     std::vector<std::string> rlayerNames(rawdb.getNumRLayers());
+    size_t maxLayerName = 1;
     for (int l = 0; l < rawdb.getNumRLayers(); l++) {
         rlayerNames[l] = rawdb.getRLayer(l)->name();
+        maxLayerName = std::max(maxLayerName, rlayerNames[l].size());
     }
+
+    char temp[24];
     auto number = [&](int num) {
-        if (num == 0)
-            s[cur++] = '0';
-        else {
-            int len = 0;
-            while (num) temp[len++] = num % 10, num /= 10;
-            for (int i = len - 1; i >= 0; i--) s[cur++] = temp[i] + '0';
+        // 4 coordinates plus separators fit inside the per-guide reservation
+        // made by singleGuide(); this only writes digits.
+        if (num == 0) {
+            put('0');
+            return;
         }
+        bool neg = num < 0;
+        unsigned int mag = neg ? (unsigned int)(-(long long)num) : (unsigned int)num;
+        int len = 0;
+        while (mag) temp[len++] = (char)('0' + mag % 10), mag /= 10;
+        if (neg) put('-');
+        for (int i = len - 1; i >= 0; i--) put(temp[i]);
     };
     auto singleGuide = [&](int xmin, int xmax, int ymin, int ymax, int layer) {
-        number(gridlines[0][xmin]);
-        s[cur++] = ' ';
-        number(gridlines[1][ymin]);
-        s[cur++] = ' ';
-        number(gridlines[0][xmax + 1]);
-        s[cur++] = ' ';
-        number(gridlines[1][ymax + 1]);
-        s[cur++] = ' ';
-        for (auto e : rlayerNames[layer]) {
-            s[cur++] = e;
+        // The via path emits layer+1 unconditionally, and rlayerNames is sized from the RAW db's
+        // layer count, which need not equal nLayers. Bound the index rather than trust it.
+        if (layer < 0 || (size_t)layer >= rlayerNames.size()) {
+            logger.error("Route guide references layer %d, outside the %zu known routing layers; "
+                         "declining guide output",
+                         layer, rlayerNames.size());
+            return false;
         }
-        s[cur++] = '\n';
+        // 4 numbers (<= 12 chars each) + 4 separators + the layer name + '\n'.
+        if (!reserve(4 * 12 + 4 + maxLayerName + 1)) return false;
+        number(gridlines[0][xmin]);
+        put(' ');
+        number(gridlines[1][ymin]);
+        put(' ');
+        number(gridlines[0][xmax + 1]);
+        put(' ');
+        number(gridlines[1][ymax + 1]);
+        put(' ');
+        for (auto e : rlayerNames[layer]) put(e);
+        put('\n');
+        return true;
     };
 
     auto printGrGuides = [&](int netId) {
@@ -1095,53 +1152,70 @@ void GRDatabase::writeGuides(std::string outputFile) {
             }
             if (l >= nLayers || x + (!(l & 1) ^ m1direction) * wires[i + 1] >= xSize ||
                 y + ((l & 1) ^ m1direction) * wires[i + 1] >= ySize) {
-                logger.error("Net %d OUT OF BOUNDARY", netId);
-                exit(0);
+                // A routed segment outside the grid is a router defect, not a
+                // reason to kill the host: decline so the caller falls back.
+                logger.error("Net %d routed OUT OF BOUNDARY; declining guide output", netId);
+                return false;
             }
-            singleGuide(xmin, xmax, ymin, ymax, l);
+            if (!singleGuide(xmin, xmax, ymin, ymax, l)) return false;
         }
         auto vias = grNets[netId].getVias();
         for (auto p : vias) {
             int l = p / nMaxGrid / nMaxGrid, x = p % (nMaxGrid * nMaxGrid) / nMaxGrid, y = p % nMaxGrid;
             if (!(l & 1) ^ m1direction) std::swap(x, y);
-            singleGuide(x, x, y, y, l);
-            singleGuide(x, x, y, y, l + 1);
-            if (l + 2 < nLayers) singleGuide(x, x, y, y, l + 2);
+            if (!singleGuide(x, x, y, y, l)) return false;
+            if (!singleGuide(x, x, y, y, l + 1)) return false;
+            if (l + 2 < nLayers && !singleGuide(x, x, y, y, l + 2)) return false;
         }
         auto pins = grNets[netId].getPins();
-        for (auto& temp : pins)
-            for (auto& p : temp) {
+        for (auto& pinShapes : pins)
+            for (auto& p : pinShapes) {
                 int l = p / nMaxGrid / nMaxGrid, x = p % (nMaxGrid * nMaxGrid) / nMaxGrid, y = p % nMaxGrid;
                 if (!(l & 1) ^ m1direction) std::swap(x, y);
-                // int  xmin = x, xmax = x, ymin = y, ymax = y;
                 int lmin = std::max(0, l - 2), lmax = std::min(nLayers - 1, l + 2);
                 int xmin = std::max(0, x - 1), xmax = std::min(xSize - 1, x + 1);
                 int ymin = std::max(0, y - 1), ymax = std::min(ySize - 1, y + 1);
-                for (int i = lmin; i <= lmax; i++) singleGuide(xmin, xmax, ymin, ymax, i);
+                for (int i = lmin; i <= lmax; i++)
+                    if (!singleGuide(xmin, xmax, ymin, ymax, i)) return false;
             }
+        return true;
     };
-    for (int netId = 0; netId < grNets.size(); netId++) {
+
+    bool ok = true;
+    for (size_t netId = 0; netId < grNets.size() && ok; netId++) {
         int rawdbNetId = gpdb.getNets()[netId].getOriDBId();
-        for (auto e : rawdb.nets[rawdbNetId]->name) {
-            s[cur++] = e;
+        const std::string& netName = rawdb.nets[rawdbNetId]->name;
+        if (!reserve(netName.size() + 3)) {
+            ok = false;
+            break;
         }
-        s[cur++] = '\n';
-        s[cur++] = '(';
-        s[cur++] = '\n';
-        printGrGuides(netId);
-        s[cur++] = ')';
-        s[cur++] = '\n';
-        if (cur * 1.1 > LLL) {
-            fwrite(s, sizeof(char), cur, file);
-            cur = 0;
+        for (auto e : netName) put(e);
+        put('\n');
+        put('(');
+        put('\n');
+        if (!printGrGuides((int)netId)) {
+            ok = false;
+            break;
         }
-        if (cur > LLL) {
-            logger.error("LLL too small. Please increase LLL.");
-            exit(0);
+        if (!reserve(2)) {
+            ok = false;
+            break;
         }
+        put(')');
+        put('\n');
     }
-    fwrite(s, sizeof(char), cur, file);
-    fclose(file);
+    if (ok) flush();
+    ok = ok && io_ok;
+    if (fclose(file) != 0) {
+        logger.error("Failed to close route-guide file %s", outputFile.c_str());
+        ok = false;
+    }
+    if (!ok) {
+        // A partial guide file is worse than none: the caller's fallback keys on
+        // the file being absent.
+        std::remove(outputFile.c_str());
+    }
+    return ok;
 }
 
 }  // namespace gr

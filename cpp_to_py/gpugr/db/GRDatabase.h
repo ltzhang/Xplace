@@ -102,7 +102,10 @@ public:
     // Mirrors reportGRStat() but keeps the per-net breakdown and converts gcell spans to DBU via the
     // gridlines (same conversion writeGuides() uses). Consumed by WiseSyn for route-accurate RC.
     std::vector<std::pair<std::string, double>> reportGRNetLength();
-    void writeGuides(std::string outputFile);
+    // Bounded, checked writer: returns false (and removes any partial file) on an
+    // IO failure or an out-of-grid segment instead of terminating the host, so the
+    // caller can decline GGR and keep its interconnect estimate (AUD-A33k-001).
+    bool writeGuides(std::string outputFile);
 
     int encodeId(int l, int x, int y);
     std::tuple<int, int, int, int> getOrientOffset(int orient, int lx, int ly, int hx, int hy);

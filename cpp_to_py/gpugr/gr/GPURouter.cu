@@ -35,8 +35,14 @@ __managed__ int STAMP = 0, wireLen, viaLen;
         }                                                                                         \
     } while (0)
 
+// Capacity of the managed pattern-route scratch, in ints. These are the numbers
+// prepare() is preflighted against; they were previously bare literals tested
+// only AFTER the write (AUD-A33m-001).
+static constexpr int kPointsCapacity = 20000000;
+static constexpr int kGbPointsCapacity = 10000000;
+
 bool GPURouter::initialize(int device_id, int layer, int x, int y, int N_, int cgxsize_, int cgysize_, int direction, int csrn_scale) {
-    gpuMR.startGPU(device_id, layer, cgxsize_, cgysize_);
+    if (!gpuMR.startGPU(device_id, layer, cgxsize_, cgysize_)) return false;
     DEVICE_ID = device_id;
     DIRECTION = direction;
     COARSENING_SCALE = csrn_scale;
@@ -885,8 +891,8 @@ bool GPURouter::route(std::vector<GrNet> &nets, int iter) {
             if(points == nullptr) {
                 // P2g: the per-iteration scratch was the last unchecked allocation in the route
                 // loop — a failure here previously crashed in prepare() instead of declining.
-                GGR_CK(cudaMallocManaged(&points, 20000000 * sizeof(int)));
-                GGR_CK(cudaMallocManaged(&gbpoints, 10000000 * sizeof(int)));
+                GGR_CK(cudaMallocManaged(&points, (size_t)kPointsCapacity * sizeof(int)));
+                GGR_CK(cudaMallocManaged(&gbpoints, (size_t)kGbPointsCapacity * sizeof(int)));
             }
             // double prepare_part_time = 0;
             double prepare_detailed_time = 0;
@@ -899,10 +905,24 @@ bool GPURouter::route(std::vector<GrNet> &nets, int iter) {
                 int netId = netsToRoute[startpos + i];
                 points[i] = offset;
                 gbpoints[i] = gbPinOffset;
-                offset += prepare(prepare_detailed_time, nets[netId], points + offset, routesOffsetCPU[netId], gbpoints + gbPinOffset, gbPinOffset, X, Y, N, LAYER, DIRECTION);
+                // Hand prepare() the REMAINING capacity of both managed buffers. It
+                // preflights this net against them and returns -1 rather than writing
+                // past either one; the overflow test used to run only afterwards
+                // (AUD-A33m-001), and the degree guards were log-only (AUD-A33l-001).
+                int advance = prepare(prepare_detailed_time, nets[netId], points + offset,
+                                      (long long)kPointsCapacity - offset, routesOffsetCPU[netId],
+                                      gbpoints + gbPinOffset,
+                                      (long long)kGbPointsCapacity - gbPinOffset, gbPinOffset,
+                                      X, Y, N, LAYER, DIRECTION);
+                if (advance < 0) {
+                    logger.error(
+                        "GGR: pattern-route preparation declined net %d; declining GGR so the "
+                        "caller keeps its interconnect estimate",
+                        netId);
+                    return false;
+                }
+                offset += advance;
             }
-            if(offset > 20000000 || gbPinOffset > 10000000)
-                logger.error("ERROR offset %d %d", offset, gbPinOffset);
             timer2 += prepare_detailed_time;
             prpreparetime += clock() - t;
             t = clock();
@@ -914,7 +934,7 @@ bool GPURouter::route(std::vector<GrNet> &nets, int iter) {
             calculateCellResource<<<BLOCK_NUMBER(LAYER * N * N), BLOCK_SIZE>>> (cell_resource, wires, fixed, vias, capacity, N, LAYER, LAYER * N * N, resourceModel);
             calculateCoarseCost<<<LAYER * cgxsize, cgysize>>> (cell_resource, gpuMR.cost, wires, fixed, vias, capacity, N, cgxsize, cgysize, X, Y, LAYER, DIRECTION, COARSENING_SCALE);    
             calculateCoarseVia<<<(LAYER - 1) * cgxsize, cgysize>>> (cell_resource, gpuMR.via, wires, fixed, vias, capacity, N, LAYER, cgxsize, cgysize, X, Y, DIRECTION, COARSENING_SCALE);
-            gpuMR.run(DIRECTION, iter);
+            if (!gpuMR.run(DIRECTION, iter)) return false;
             int pin10 = 0;
             for(int i = 0; i < batchSize; i++) {
                 int netId = netsToRoute[startpos + i], cur = 0, *pins = allpins + i * MAX_PIN_SIZE_PER_NET;
@@ -943,7 +963,7 @@ bool GPURouter::route(std::vector<GrNet> &nets, int iter) {
             initMap<<<BLOCK_NUMBER((int64_t)batchSize * LAYER * N * N), BLOCK_SIZE>>> (dist, prev, N * N * LAYER, (int64_t)batchSize * N * N * LAYER);
             setStartCells<<<batchSize, 1>>> (dist, allpins, MAX_PIN_SIZE_PER_NET, N * N * LAYER);
             double t = clock();
-            gpuMR.getResults(costtime, costSum, allpins, dist, prev, cost, viaCost, wires, vias, routes, N, COARSENING_SCALE, DIRECTION, batchSize, netsToRoute[startpos]);
+            if (!gpuMR.getResults(costtime, costSum, allpins, dist, prev, cost, viaCost, wires, vias, routes, N, COARSENING_SCALE, DIRECTION, batchSize, netsToRoute[startpos])) return false;
             cudaDeviceSynchronize();
             mrtime += (clock() - t) * 1.0 / CLOCKS_PER_SEC;
         }
@@ -1112,13 +1132,34 @@ bool GPURouter::setToNets(std::vector<GrNet> &nets, const std::vector<int> *rout
     int num_net_use_too_many_route = 0;
     for(size_t netId = 0; netId < nets.size(); netId++) {
         std::vector<int> wires, vias;
+        const int span = routesOffsetCPU[netId + 1] - routesOffsetCPU[netId];
         int *routesSub = routesCPU + routesOffsetCPU[netId];
-        mx = std::max(mx, routesSub[0] / pinNumCPU[netId]);
-        if(routesSub[0] > routesOffsetCPU[netId + 1] - routesOffsetCPU[netId]) {
-            num_net_use_too_many_route++;
-            // std::cerr << "ERROR: too many routesSub! Please set MAX_ROUTE_LEN_PER_PIN larger than " << routesSub[0] / pinNumCPU[netId] << std::endl;
+        // AUD-A33n-001: routesSub[0] is a COUNT the device wrote. It was trusted:
+        // it divided by an unguarded pinNumCPU[netId], the per-net span test only
+        // incremented a counter, and the loop then read routesSub[i+1] up to that
+        // count -- an out-of-bounds read of the host buffer, which either installs
+        // corrupt wires/vias into the guide or faults the embedded interpreter
+        // BEFORE WiseSyn's loud FLUTE fallback can decline. Validate instead.
+        if (span <= 0 || pinNumCPU[netId] <= 0) {
+            std::cerr << "ERROR: GGR net " << netId << " has a degenerate route span (" << span
+                      << ") or pin count (" << pinNumCPU[netId]
+                      << "); declining the route rather than reading past it\n";
+            return false;
         }
-        for(int i = 1; i < routesSub[0]; i += 2) {
+        const int count = routesSub[0];
+        // The count includes itself, then (location, length) pairs, so it is odd
+        // and cannot exceed the net's own span.
+        if (count < 1 || count > span || (count % 2) == 0) {
+            std::cerr << "ERROR: GGR net " << netId << " reports " << count
+                      << " route entries against a span of " << span
+                      << " (must be odd and within the span); declining the route rather than "
+                         "reading past it. If the count exceeds the span, MAX_ROUTE_LEN_PER_PIN ("
+                      << MAX_ROUTE_LEN_PER_PIN << ") is too small for "
+                      << (pinNumCPU[netId] > 0 ? count / pinNumCPU[netId] : count) << ".\n";
+            return false;
+        }
+        mx = std::max(mx, count / pinNumCPU[netId]);
+        for(int i = 1; i < count; i += 2) {
             if (routesSub[i + 1] > 0) {
                 wires.emplace_back(routesSub[i]);
                 wires.emplace_back(routesSub[i + 1]);
@@ -1131,10 +1172,7 @@ bool GPURouter::setToNets(std::vector<GrNet> &nets, const std::vector<int> *rout
         //nets[netId].useExtraVias();
     };
     logger.info("max routes[0] = %d", mx);
-    if (num_net_use_too_many_route) {
-        std::cerr << "ERROR: there are " << num_net_use_too_many_route << " nets use too many route segments!";
-        std::cerr << " Please set MAX_ROUTE_LEN_PER_PIN (" << MAX_ROUTE_LEN_PER_PIN << ") larger than " << mx << std::endl;
-    }
+    (void)num_net_use_too_many_route;
     return true;
 }
 

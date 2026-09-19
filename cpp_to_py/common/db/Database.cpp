@@ -226,20 +226,29 @@ void Database::clearDesign() {
     designName = "";
     regions.push_back(new Region("default"));
 
-    if (!powerNet) {
+    // The test was inverted: these five owned helpers were deleted only when the
+    // pointer was already null, so every live allocation leaked and reset()
+    // then overwrote the owner.  Delete when non-null and clear the pointer so
+    // a second clear is a no-op.
+    if (powerNet) {
         delete powerNet;
+        powerNet = nullptr;
     }
-    if (!siteMap) {
+    if (siteMap) {
         delete siteMap;
+        siteMap = nullptr;
     }
-    if (!gcellgrid) {
+    if (gcellgrid) {
         delete gcellgrid;
+        gcellgrid = nullptr;
     }
-    if (!bsRouteInfo) {
+    if (bsRouteInfo) {
         delete bsRouteInfo;
+        bsRouteInfo = nullptr;
     }
-    if (!edgetypes) {
+    if (edgetypes) {
         delete edgetypes;
+        edgetypes = nullptr;
     }
 }
 

@@ -297,16 +297,29 @@ torch::Tensor density_map_cuda_forward(torch::Tensor normalize_node_info,
         // use cache to save runtime
         int cp_threads = 512;
         int cp_blocks = (num_bin + cp_threads - 1) / cp_threads;
+        // AUD-A33f-001: the cudaMalloc/cudaFree statuses were never checked, so a failed
+        // allocation left a NULL (or stale) pointer that three kernels then wrote through.
+        // Check both and raise a typed failure instead; TORCH_CHECK becomes a Python exception
+        // that the WiseSyn driver already catches and turns into a declined placement.
         static unsigned long long *aux_mat_uint64_ptr = nullptr;
         static int aux_mat_uint64_size = -1;
-        if (aux_mat_uint64_ptr == nullptr) {
-            aux_mat_uint64_size = num_bin;
-            cudaMalloc(&aux_mat_uint64_ptr, aux_mat_uint64_size * sizeof(unsigned long long));
-        } else if (num_bin != aux_mat_uint64_size) {
-            cudaFree(aux_mat_uint64_ptr);
+        if (aux_mat_uint64_ptr != nullptr && num_bin != aux_mat_uint64_size) {
+            cudaError_t fe = cudaFree(aux_mat_uint64_ptr);
             aux_mat_uint64_ptr = nullptr;
+            aux_mat_uint64_size = -1;
+            TORCH_CHECK(fe == cudaSuccess,
+                        "density_map_cuda: cudaFree of the deterministic aux buffer failed: ",
+                        cudaGetErrorString(fe));
+        }
+        if (aux_mat_uint64_ptr == nullptr) {
+            unsigned long long *fresh = nullptr;
+            cudaError_t ae =
+                cudaMalloc(&fresh, static_cast<size_t>(num_bin) * sizeof(unsigned long long));
+            TORCH_CHECK(ae == cudaSuccess,
+                        "density_map_cuda: cudaMalloc of the deterministic aux buffer (", num_bin,
+                        " bins) failed: ", cudaGetErrorString(ae));
+            aux_mat_uint64_ptr = fresh;
             aux_mat_uint64_size = num_bin;
-            cudaMalloc(&aux_mat_uint64_ptr, aux_mat_uint64_size * sizeof(unsigned long long));
         }
         copyFromFloatAuxMat<<<cp_blocks, cp_threads, 0, stream>>>(
             aux_mat_uint64_ptr, aux_mat.data_ptr<float>(), scalar, inv_scalar, num_bin);

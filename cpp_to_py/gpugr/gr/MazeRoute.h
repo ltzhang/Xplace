@@ -11,12 +11,15 @@ extern const int MAX_LAYER_NUM, MAX_PIN_NUM;
 
 class GPUMazeRouter {
 public:
-    void startGPU(int device_id, int layer, int x, int y);
+    // Checked allocations; false means "decline GGR" (AUD-A33h-001).
+    bool startGPU(int device_id, int layer, int x, int y);
     void endGPU();
     void query();
-    void run(int DIRECTION, int iterleft);
+    // false on a CUDA error: the caller declines GGR instead of the host being killed.
+    bool run(int DIRECTION, int iterleft);
 
-    void getResults(double &t,
+    // false on a CUDA error: the caller declines GGR (AUD-A33h-001).
+    bool getResults(double &t,
                     int64_t *costSum,
                     int *pins,
                     int *dist,

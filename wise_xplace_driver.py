@@ -532,7 +532,9 @@ def place_arrays(arrays, util, seed=0, deterministic=True):
     Never raises across the boundary — any failure is reported in ["error"] with ok=False and no
     fabricated coordinates (rule #7).
     """
-    result = {"ok": False, "coords": [], "gp_hpwl": -1.0, "error": ""}
+    result = {"ok": False, "coords": [], "gp_hpwl": -1.0, "error": "",
+              "legal": None, "macro_legal": None, "greedy_legal": None, "abacus_legal": None,
+              "abacus_rolled_back": False}
     prev_cwd = os.getcwd()
     prev_argv = list(sys.argv)
     outdir = None
@@ -597,6 +599,16 @@ def place_arrays(arrays, util, seed=0, deterministic=True):
         coords_input = torch.empty_like(coords_canon)
         coords_input[input_perm] = coords_canon   # canonical row k -> input row perm[k]
         result["coords"] = coords_input.tolist()
+        # The legalizer's OWN verdicts, as data rather than log text (AUD-A33p-001, rule 7).
+        # `run_lg` logged a failed check and committed the coordinates anyway, and the bridge
+        # committed on ok=True alone.
+        try:
+            from src.detail_placement import legalization_record
+            for key in ("legal", "macro_legal", "greedy_legal", "abacus_legal",
+                        "abacus_rolled_back"):
+                result[key] = legalization_record.get(key)
+        except BaseException:
+            pass
         result["ok"] = True
         return result
     except BaseException as e:
@@ -651,7 +663,9 @@ def legalize_arrays(arrays, deterministic=True):
         from src.database import PlaceData
         from src.detail_placement import (
             get_ori_scale_factor,
+            legalization_record,
             preprocess_db_cache,
+            reset_legalization_record,
             run_lg,
             setup_detailed_rawdb,
         )
@@ -685,6 +699,7 @@ def legalize_arrays(arrays, deterministic=True):
         # detail_placement keeps a module-level tensor cache keyed by nothing — reset it exactly
         # like detail_placement_main does before building a rawdb for a fresh design.
         preprocess_db_cache.reset()
+        reset_legalization_record()
         node_pos = data.node_pos.clone()   # per-node centers at the CALLER's coordinates
         node_pos = run_lg(node_pos, data, args, logger)
 
@@ -711,6 +726,13 @@ def legalize_arrays(arrays, deterministic=True):
         result["ok"] = False
         return result
     finally:
+        # run_lg populates a MODULE-GLOBAL tensor cache; releasing cwd/argv while leaving six
+        # host/device tensors referenced was the other half of AUD-A33q-001.
+        try:
+            from src.detail_placement import preprocess_db_cache as _cache
+            _cache.reset()
+        except BaseException:
+            pass
         os.chdir(prev_cwd)
         sys.argv = prev_argv
         if outdir is not None:

@@ -11,6 +11,7 @@
 
 import numpy as np
 import numba as nb
+import time
 import logging
 import pulp as pl
 import igraph as ig
@@ -872,11 +873,39 @@ def macro_legalization_multi(macro_info, args, logger):
         # Macros are legal, skip legalization
         return macro_pos, True
 
+    # AUD-A33r-001: constraint-graph construction is DENSE in the macro count -- an int8 N x N
+    # edge-type matrix plus two float N x N matrices, then an (N+2) x (N+2) x 2 adjacency/weight
+    # pair and two igraph objects, all built BEFORE any solver time limit applies. Nothing bounded
+    # either the memory or the construction time. Estimate both against a configured cap and
+    # decline (keeping the incoming coordinates) instead of allocating first and finding out.
+    #
+    # ~19 bytes per macro pair covers the int8 edge-type matrix plus the two float matrices; the
+    # igraph/adjacency stage adds a comparable term, so budget 2x.
+    num_macros = int(macro_pos.shape[0])
+    est_bytes = 2 * 19 * num_macros * num_macros
+    max_macros = int(getattr(args, "macro_lg_max_macros", 0) or 20000)
+    max_bytes = int(getattr(args, "macro_lg_max_bytes", 0) or (8 << 30))
+    if num_macros > max_macros or est_bytes > max_bytes:
+        logger.error(
+            "Macro legalization DECLINED: %d movable+fixed macros would need about %.2f GiB for "
+            "the dense constraint graph (caps: %d macros / %.2f GiB). The incoming macro "
+            "placement is kept." %
+            (num_macros, est_bytes / float(1 << 30), max_macros, max_bytes / float(1 << 30)))
+        return macro_pos, False
+
+    # One deadline over the WHOLE invocation -- graph construction, refinement, model assembly and
+    # every solver call -- not just per already-built model.
+    lg_deadline = time.time() + float(getattr(args, "macro_lg_time_limit", 0) or 600.0)
+
     macro_pos = macro_rough_align(macro_pos, macro_size, macro_fixed, die_ll, die_ur, inv_scalar)
 
     def macro_lg_handler(
         ml_func, method_name, solver, best_result, *func_args, max_times=1, timeLimit=None, **ml_func_kwargs
     ):
+        if time.time() > lg_deadline:
+            logger.error("Macro legalization deadline exceeded before [%s]; declining further "
+                         "attempts and keeping the best result so far." % method_name)
+            return best_result
         total_displacement = 0
         for i in range(max_times):
             solver.timeLimit = (i + 1) * 20 if timeLimit is None else timeLimit
@@ -917,12 +946,21 @@ def macro_legalization_multi(macro_info, args, logger):
 
     if not best_result[1]:
         logger.warning("Both LPs are infeasible. Try ILP version.")
-        macro_lg_handler(macro_legalization_ilp, "ilp", solver, best_result, *func_args, timeLimit=120)
+        # The return value was DISCARDED here, so a legal ILP candidate was computed and thrown
+        # away and the failed LP candidate was committed instead (AUD-A33r-002).
+        best_result = macro_lg_handler(macro_legalization_ilp, "ilp", solver, best_result, *func_args, timeLimit=120)
         if not best_result[1]:
             logger.error("ILP is infeasible.")
 
     # commit the result no matter it is legal or not
     macro_pos, solve_success, displacement, method_name = best_result
+    # A "successful" solve whose coordinates are missing or non-finite is not a solution:
+    # report it as a failure so the caller keeps the incoming placement.
+    if solve_success:
+        if macro_pos is None or not np.all(np.isfinite(np.asarray(macro_pos, dtype=np.float64))):
+            logger.error("Macro legalization reported success with missing/non-finite coordinates; "
+                         "treating it as a failure.")
+            return None, False
     # plot_macros(macro_pos, macro_size, macro_fixed, die_info, img_path="legalized_after.png")
     if solve_success:
         logger.info("Macro Legalization Success. Select macro legalization [%s]. Displacement = %.2f" % (method_name, displacement))

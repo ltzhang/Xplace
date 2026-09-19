@@ -65,7 +65,10 @@ GPUTimer::~GPUTimer() {
     cudaFree(__pinRAT__);
     cudaFree(__pinAT__);
 
-    allocator->~GPULutAllocator();
+    // `new GPULutAllocator()` above; calling the destructor by hand ran the cleanup but never
+    // released the object's own storage (AUD-A33o-002).
+    delete allocator;
+    allocator = nullptr;
     cudaFree(d_allocator);
 }
 

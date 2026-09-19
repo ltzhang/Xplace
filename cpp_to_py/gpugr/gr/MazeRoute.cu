@@ -869,7 +869,7 @@ __global__ void setInf(int *map, int *prev) {
 
 void GPUMazeRouter::query() { printf("avg min max: %d %d %d\n", sumLen / sumCnt, minLen, maxLen); }
 
-void GPUMazeRouter::run(int DIRECTION, int iterleft) {
+bool GPUMazeRouter::run(int DIRECTION, int iterleft) {
     auto startTime = clock();
     MAX_TURN_NUM = 5;
     for (int i = 1; i < LAYER; i++)
@@ -883,15 +883,19 @@ void GPUMazeRouter::run(int DIRECTION, int iterleft) {
     cudaDeviceSynchronize();
     {
         cudaDeviceSynchronize();
-        int errorType = cudaGetLastError();
-        if (errorType) {
-            std::cerr << "run.cu0 CUDA ERROR: " << errorType << std::endl;
-            exit(0);
+        cudaError_t errorType = cudaGetLastError();
+        if (errorType != cudaSuccess) {
+            // Was `exit(0)`: killed the embedded host AND reported success to whatever launched
+            // it, past the caller's FLUTE fallback. Decline instead.
+            std::cerr << "GGR maze route: CUDA error " << (int)errorType << " ("
+                      << cudaGetErrorString(errorType) << "); declining GGR" << std::endl;
+            return false;
         }
     }
+    return true;
 }
 
-void GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, int *dist, int *fgprev, int *wireCost, int *viaCost, int *wires, int *vias, int *routes, int N, int SCALE, int DIRECTION, int batchSize, int netId) {  
+bool GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, int *dist, int *fgprev, int *wireCost, int *viaCost, int *wires, int *vias, int *routes, int N, int SCALE, int DIRECTION, int batchSize, int netId) {  
     DDEBUG = netId;
     /*printf("Pin Number: %d\n", pins[1]);
     printf("Coarse-Grained:\n");
@@ -1023,10 +1027,25 @@ void GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, in
     }
     //time_cnt += clock() - t;
     //}
-    { cudaDeviceSynchronize(); int errorType = cudaGetLastError(); if(errorType) { std::cerr << "run.2 CUDA ERROR: " << errorType  << std::endl; exit(0); }}
+    // A CUDA error here used to `exit(0)`: it killed the embedded host AND reported
+    // SUCCESS to whatever launched it, past the caller's FLUTE fallback. Decline
+    // instead so GPURouter::route() returns false and the host keeps its estimate.
+    {
+        cudaDeviceSynchronize();
+        cudaError_t errorType = cudaGetLastError();
+        if (errorType != cudaSuccess) {
+            std::cerr << "GGR maze route: CUDA error " << (int)errorType << " ("
+                      << cudaGetErrorString(errorType) << "); declining GGR" << std::endl;
+            return false;
+        }
+    }
+    return true;
 }
 
-void GPUMazeRouter::startGPU(int device_id, int layer, int x, int y) {
+// Every allocation is checked and every pointer is nulled first, so a partial
+// failure leaves endGPU()'s unconditional cudaFree calls safe and the caller
+// can decline GGR rather than proceed on null device memory.
+bool GPUMazeRouter::startGPU(int device_id, int layer, int x, int y) {
     cudaSetDevice(device_id);
     LAYER = layer;
     X = x;
@@ -1034,16 +1053,34 @@ void GPUMazeRouter::startGPU(int device_id, int layer, int x, int y) {
     NX = NY = 1;
     while (NX <= X) NX <<= 1;
     while (NY <= Y) NY <<= 1;
-    cudaMalloc(&markMap, MAX_PIN_NUM * MAX_NUM_NET * 10 * sizeof(int));
-    cudaMalloc(&cost, LAYER * X * Y * sizeof(int));
-    cudaMalloc(&via, LAYER * X * Y * sizeof(int));
-    cudaMalloc(&costL, LAYER * X * Y * sizeof(int));
-    cudaMalloc(&costR, LAYER * X * Y * sizeof(int));
-    cudaMalloc(&reset, MAX_NUM_NET * LAYER * X * Y * sizeof(int));
-    cudaMemset(reset, 0, MAX_NUM_NET * LAYER * X * Y * sizeof(int));
-    cudaMalloc(&cudaMap, MAX_NUM_NET * LAYER * X * Y * sizeof(int));
-    cudaMalloc(&cudaRoutedPin, MAX_PIN_NUM * MAX_NUM_NET * sizeof(int));
-    cudaMalloc(&cudaPrev, MAX_NUM_NET * LAYER * X * Y * sizeof(int));
+    markMap = cost = via = costL = costR = reset = cudaMap = cudaRoutedPin = cudaPrev = nullptr;
+
+#define MR_CK(call)                                                                            \
+    do {                                                                                       \
+        cudaError_t _e = (call);                                                               \
+        if (_e != cudaSuccess) {                                                               \
+            std::cerr << "GGR maze route: GPU allocation failed (" << cudaGetErrorString(_e)   \
+                      << ") at " << __FILE__ << ":" << __LINE__                                \
+                      << "; declining GGR" << std::endl;                                       \
+            return false;                                                                      \
+        }                                                                                      \
+    } while (0)
+
+    // int64 arithmetic: MAX_NUM_NET * LAYER * X * Y overflows int32 on a large die.
+    const int64_t grid = (int64_t)LAYER * X * Y;
+    const int64_t batched = (int64_t)MAX_NUM_NET * grid;
+    MR_CK(cudaMalloc(&markMap, (int64_t)MAX_PIN_NUM * MAX_NUM_NET * 10 * sizeof(int)));
+    MR_CK(cudaMalloc(&cost, grid * sizeof(int)));
+    MR_CK(cudaMalloc(&via, grid * sizeof(int)));
+    MR_CK(cudaMalloc(&costL, grid * sizeof(int)));
+    MR_CK(cudaMalloc(&costR, grid * sizeof(int)));
+    MR_CK(cudaMalloc(&reset, batched * sizeof(int)));
+    MR_CK(cudaMemset(reset, 0, batched * sizeof(int)));
+    MR_CK(cudaMalloc(&cudaMap, batched * sizeof(int)));
+    MR_CK(cudaMalloc(&cudaRoutedPin, (int64_t)MAX_PIN_NUM * MAX_NUM_NET * sizeof(int)));
+    MR_CK(cudaMalloc(&cudaPrev, batched * sizeof(int)));
+#undef MR_CK
+    return true;
 }
 
 void GPUMazeRouter::endGPU() {

@@ -56,7 +56,7 @@ public:
         cudaFree(m_keys_in);
         cudaFree(m_keys_out);
         cudaFree(m_values_out);
-        checkCurand(curandDestroyGenerator(m_gen));
+        checkCurandNoThrow(curandDestroyGenerator(m_gen));
     }
     /// @brief top API to shuffle data. It can be called repeatedly.
     void operator()() {

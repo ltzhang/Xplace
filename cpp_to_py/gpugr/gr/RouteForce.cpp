@@ -187,7 +187,12 @@ void RouteForce::run_ggr() {
     logger.info("Total GPU Routing time: %.4f", tot_time);
 
     if (grSetting.routeGuideFile != "") {
-        grdb.writeGuides(grSetting.routeGuideFile);
+        if (!grdb.writeGuides(grSetting.routeGuideFile)) {
+            // No usable guide file: the driver's absent-guide check turns this into
+            // the documented loud FLUTE fallback (#7).
+            logger.warning("GGR produced no route-guide file; the caller keeps its interconnect "
+                           "estimate.");
+        }
     }
 
     logger.info("Total GPU GR Time: %.4f", T_total.elapsed());

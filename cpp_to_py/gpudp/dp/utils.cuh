@@ -5,32 +5,59 @@
 #include <float.h>
 #include <limits.h>
 
+#include <stdexcept>
+#include <string>
+
 #include "cub/cub.cuh"
 
-#define checkCuda(expression)                                                                                \
-    {                                                                                                        \
-        cudaError_t status = (expression);                                                                   \
-        if (status != cudaSuccess) {                                                                         \
-            printf("CUDA Runtime Error: %s at %s:%d\n", cudaGetErrorString(expression), __FILE__, __LINE__); \
-            std::exit(EXIT_FAILURE);                                                                         \
-        }                                                                                                    \
+// A GPU runtime failure must NOT kill the host.  These macros run inside an
+// embedded interpreter: a std::exit here destroys the whole session and
+// bypasses every recovery layer (the Python `except BaseException`, the
+// caller's ok=False result, and the host's naive-placement restore).  Throw
+// instead; pybind11 converts the exception into a Python exception the driver
+// already catches.  The status is captured ONCE -- the previous code passed
+// `expression` to cudaGetErrorString, re-issuing the CUDA call while building
+// the error string.
+#define checkCuda(expression)                                                                     \
+    {                                                                                             \
+        cudaError_t status = (expression);                                                        \
+        if (status != cudaSuccess) {                                                              \
+            throw std::runtime_error(std::string("CUDA runtime error: ") +                        \
+                                     cudaGetErrorString(status) + " (" #expression ") at " +      \
+                                     __FILE__ + ":" + std::to_string(__LINE__));                  \
+        }                                                                                         \
     }
 
-#define checkCurand(expression)                                    \
-    {                                                              \
-        curandStatus_t status = (expression);                      \
-        if (status != CURAND_STATUS_SUCCESS) {                     \
-            printf("Curand Error at %s:%d\n", __FILE__, __LINE__); \
-            std::exit(EXIT_FAILURE);                               \
-        }                                                          \
+#define checkCurand(expression)                                                                   \
+    {                                                                                             \
+        curandStatus_t status = (expression);                                                     \
+        if (status != CURAND_STATUS_SUCCESS) {                                                    \
+            throw std::runtime_error(std::string("cuRAND error ") + std::to_string((int)status) + \
+                                     " (" #expression ") at " + __FILE__ + ":" +                  \
+                                     std::to_string(__LINE__));                                   \
+        }                                                                                         \
     }
 
-#define allocateCuda(var, size, type)                                                \
-    {                                                                                \
-        cudaError_t status = cudaMalloc(&(var), (size) * sizeof(type));              \
-        if (status != cudaSuccess) {                                                 \
-            printf("cudaMalloc failed for " #var " at %s:%d\n", __FILE__, __LINE__); \
-        }                                                                            \
+// Destructor-safe variant: a throw during stack unwinding calls std::terminate,
+// which is worse than the exit it replaces.  Report and continue.
+#define checkCurandNoThrow(expression)                                                            \
+    {                                                                                             \
+        curandStatus_t status = (expression);                                                     \
+        if (status != CURAND_STATUS_SUCCESS) {                                                    \
+            printf("cuRAND error %d (" #expression ") at %s:%d (ignored during teardown)\n",      \
+                   (int)status, __FILE__, __LINE__);                                              \
+        }                                                                                         \
+    }
+
+#define allocateCuda(var, size, type)                                                             \
+    {                                                                                             \
+        cudaError_t status = cudaMalloc(&(var), (size) * sizeof(type));                           \
+        if (status != cudaSuccess) {                                                              \
+            (var) = nullptr;                                                                      \
+            throw std::runtime_error(std::string("cudaMalloc failed for " #var ": ") +            \
+                                     cudaGetErrorString(status) + " at " + __FILE__ + ":" +       \
+                                     std::to_string(__LINE__));                                   \
+        }                                                                                         \
     }
 
 #define allocateCopyCuda(var, rhs, size)                                                          \

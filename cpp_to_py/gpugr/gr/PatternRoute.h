@@ -4,11 +4,17 @@
 
 namespace gr {
 
+// Returns the number of ints written into @p points, or -1 to DECLINE this net
+// (degree 0, degree above the pattern-router limit, malformed FLUTE result, or
+// not enough remaining scratch). @p pointsCapacity / @p gbpointsCapacity are
+// the remaining entries in the caller's buffers, checked before the first write.
 int prepare(double &count,
             gr::GrNet &grNet,
             int *points,
+            long long pointsCapacity,
             int routesOffset,
             int *gbpoints,
+            long long gbpointsCapacity,
             int &gbPinOffset,
             int X,
             int Y,

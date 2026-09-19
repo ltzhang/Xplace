@@ -361,6 +361,9 @@ public:
             cudaFree(d_is_falling_edge_triggered);
             cudaFree(d_is_constraint);
             cudaFree(d_timing_sense);
+            // Was omitted from the free list while every other device pointer was released
+            // (AUD-A33o-002): a per-session device leak.
+            cudaFree(d_lut_template_var);
         }
     }
 

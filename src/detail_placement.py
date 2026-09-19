@@ -323,6 +323,28 @@ def commit_to_node_pos(node_pos: torch.Tensor, data:PlaceData, dp_rawdb):
     return node_pos
 
 
+# Structured record of what legalization actually did, so a caller can branch on the verdict
+# instead of scraping the log (AUD-A33p-001, contract rule 7). Reset at the head of
+# detail_placement_main; read by wise_xplace_driver and surfaced in its result dict.
+legalization_record = {
+    "macro_legal": None,
+    "greedy_legal": None,
+    "abacus_legal": None,
+    "abacus_rolled_back": False,
+    "legal": None,
+}
+
+
+def reset_legalization_record():
+    legalization_record.update({
+        "macro_legal": None,
+        "greedy_legal": None,
+        "abacus_legal": None,
+        "abacus_rolled_back": False,
+        "legal": None,
+    })
+
+
 def run_macro_legalization(node_pos, data: PlaceData, lg_rawdb, args, logger):
     if data.num_movable_macros == 0 or (data.num_movable_macros == 1 and data.num_fixed_macros == 0):
         return True
@@ -371,17 +393,22 @@ def macro_legalization_main(node_pos: torch.Tensor, data: PlaceData, args, logge
     ml_time = time.time()
     run_macro_legalization(node_pos, data, lg_rawdb, args, logger)
     # align to site/row and check
-    if gpudp.macroLegalization(lg_rawdb, data.num_bin_x, data.num_bin_y):
+    macro_legal = bool(gpudp.macroLegalization(lg_rawdb, data.num_bin_x, data.num_bin_y))
+    if macro_legal:
         lg_rawdb.commit()
         logger.info("Check Pass in Macro Legalization")
     else:
+        # Recorded, not just logged: the coordinates below are committed either way, and the
+        # caller has to be able to see that this module's own checker refused them.
         logger.error("Check failed in Macro Legalization.")
+    legalization_record["macro_legal"] = macro_legal
     # Commit result
     commit_to_node_pos(node_pos, data, lg_rawdb)
     torch.cuda.synchronize(node_pos.device)
     logger.info("***** Finish Macro Legalization, HPWL: %.6E Time: %.4f *****" % (
         get_obj_hpwl(node_pos, data, args).item(), time.time() - ml_time
     ))
+    return macro_legal
 
 
 def run_lg(node_pos: torch.Tensor, data: PlaceData, args, logger):
@@ -402,6 +429,7 @@ def run_lg(node_pos: torch.Tensor, data: PlaceData, args, logger):
     if not is_high_util:
         gpudp.greedyLegalization(lg_rawdb, num_bins_x, num_bins_y, True)
     logger.info("Start checking...")
+    greedy_legal = True
     if is_high_util or not lg_rawdb.check(get_ori_scale_factor(data)):
         logger.warning("Check failed in Greedy Legalization. Re-try by Greedy + Filler Legalization.")
 
@@ -412,11 +440,13 @@ def run_lg(node_pos: torch.Tensor, data: PlaceData, args, logger):
         logger.info("Start Filler Legalization...")
         gpudp.fillerLegalization(lg_rawdb)
         logger.info("Start checking...")
-        if not lg_rawdb.check(get_ori_scale_factor(data)):
+        greedy_legal = bool(lg_rawdb.check(get_ori_scale_factor(data)))
+        if not greedy_legal:
             logger.error("Check failed in Greedy + Filler Legalization.")
         logger.info("Finish Greedy + Filler Legalization. Time: %.4f" % (time.time() - gl_time))
     else:
         logger.info("Finish Greedy Legalization. Time: %.4f" % (time.time() - gl_time))
+    legalization_record["greedy_legal"] = greedy_legal
 
     # # Commit result
     # commit_to_node_pos(node_pos, data, lg_rawdb)
@@ -435,18 +465,45 @@ def run_lg(node_pos: torch.Tensor, data: PlaceData, args, logger):
     logger.info("***** After Greedy Legalization, HPWL: %.6E *****" %
                 get_obj_hpwl(node_pos, data, args).item())
 
+    # Snapshot the greedy result BEFORE Abacus: Abacus is a displacement-reducing REFINEMENT, so
+    # if its own checker rejects the outcome the right answer is the last checker-approved
+    # placement, not the rejected one (AUD-A33p-001).
+    pre_abacus_pos = node_pos.detach().clone()
+
     logger.info("Start running Abacus Legalization...")
     al_time = time.time()
     gpudp.abacusLegalization(lg_rawdb, num_bins_x, num_bins_y)
     logger.info("Start checking...")
-    if not lg_rawdb.check(get_ori_scale_factor(data)):
+    abacus_legal = bool(lg_rawdb.check(get_ori_scale_factor(data)))
+    if not abacus_legal:
         logger.error("Check failed in Abacus Legalization")
     logger.info("Finish Abacus Legalization. Time: %.4f" % (time.time() - al_time))
+    legalization_record["abacus_legal"] = abacus_legal
 
-    lg_rawdb.commit()
+    if abacus_legal:
+        lg_rawdb.commit()
+        # Commit result
+        commit_to_node_pos(node_pos, data, lg_rawdb)
+    elif greedy_legal:
+        # Roll back to the approved greedy placement rather than committing a rejected one.
+        logger.error("Abacus Legalization produced an ILLEGAL placement; discarding it and "
+                     "returning the greedy-legalized position. Legalization is TRUNCATED here.")
+        node_pos.data.copy_(pre_abacus_pos)
+        legalization_record["abacus_rolled_back"] = True
+    else:
+        # Nothing legal to fall back to; keep the coordinates but say so.
+        logger.error("Abacus Legalization produced an ILLEGAL placement and the greedy result was "
+                     "illegal too; no legal placement is available from this pass.")
+        lg_rawdb.commit()
+        commit_to_node_pos(node_pos, data, lg_rawdb)
 
-    # Commit result
-    commit_to_node_pos(node_pos, data, lg_rawdb)
+    # The verdict the caller acts on: the coordinates now in node_pos are the last placement a
+    # checker APPROVED. Macro legalization only runs when there are movable macros, so a None
+    # verdict there is "not applicable", not "failed". A rejected Abacus result was rolled back
+    # above, so the greedy verdict is what decides.
+    macro_legal = legalization_record["macro_legal"]
+    legalization_record["legal"] = bool((macro_legal is not False) and greedy_legal)
+
     torch.cuda.synchronize(node_pos.device)
     logger.info("***** Finish Legalization, HPWL: %.6E Time: %.4f *****" % (
         get_obj_hpwl(node_pos, data, args).item(), time.time() - gl_time
@@ -832,9 +889,20 @@ def default_detail_placement(node_pos, gpdb, rawdb, ps, data: PlaceData, args, l
 
 
 def detail_placement_main(node_pos, gpdb, rawdb, ps, data: PlaceData, args, logger):
+    # The module-global preprocess cache MUST be released on every exit, including an exception:
+    # the bare reset at the end of the function left six host/device tensors referenced (and a
+    # stale design's shapes cached) whenever anything in between raised (AUD-A33q-001).
+    preprocess_db_cache.reset()
+    reset_legalization_record()
+    try:
+        return _detail_placement_main(node_pos, gpdb, rawdb, ps, data, args, logger)
+    finally:
+        preprocess_db_cache.reset()
+
+
+def _detail_placement_main(node_pos, gpdb, rawdb, ps, data: PlaceData, args, logger):
     dp_hpwl, top5overflow, lg_time, dp_time = -1, -1, -1, -1
     gp_out_file, dp_out_file = None, None
-    preprocess_db_cache.reset()
 
     post_fix = None
     if data.dataset_format == "lefdef":
@@ -881,7 +949,5 @@ def detail_placement_main(node_pos, gpdb, rawdb, ps, data: PlaceData, args, logg
                     dp_hpwl = ext_dp_hpwl
         else:
             raise NotImplementedError("DP Engine %s unsupported" % args.dp_engine)
-
-    preprocess_db_cache.reset()
 
     return node_pos, dp_hpwl, top5overflow, lg_time, dp_time

@@ -255,11 +255,18 @@ void prepareGrNets(std::vector<gr::GrNet> &grNets,
     logger.info("#BigVec %d", points_cpu_vec.size());
 }
 
+// Returns the number of ints written into @p points, or -1 to DECLINE this net
+// (AUD-A33l-001 / AUD-A33m-001). Declining is not fatal: GPURouter::route()
+// turns it into a GGR decline, and WiseSyn keeps its FLUTE interconnect
+// estimate. @p pointsCapacity / @p gbpointsCapacity are the REMAINING entries
+// in the caller's managed scratch, checked before the first write.
 int prepare(double &count,
             gr::GrNet &grNet,
             int *points,
+            long long pointsCapacity,
             int routesOffset,
             int *gbpoints,
+            long long gbpointsCapacity,
             int &gbPinOffset,
             int X,
             int Y,
@@ -290,13 +297,25 @@ int prepare(double &count,
     xpos.erase(unique(xpos.begin(), xpos.end()), xpos.end());
     ypos.erase(unique(ypos.begin(), ypos.end()), ypos.end());
     int degree = loc2Pins.size(), cur = 0;
-    if (degree == 0) std::cerr << "ERROR: degree 0" << std::endl;
+    // Both of these were log-only and then continued into invalid FLUTE/DFS
+    // state. A degree of 0 has no tree, and a degree above the pattern router's
+    // working limit previously allocated `int x[degree * 4]` as a STACK VLA
+    // (3.2 MB at the limit, on top of three degree-sized matrices). Decline.
     constexpr int MAX_DEGREE = 100000;
-    if (degree > MAX_DEGREE) std::cerr << "Not Enough X and Y in Pattern Routing" << std::endl;
-    int x[degree * 4], y[degree * 4];
+    if (degree == 0) {
+        std::cerr << "GGR pattern route: net has degree 0; declining GGR" << std::endl;
+        return -1;
+    }
+    if (degree > MAX_DEGREE) {
+        std::cerr << "GGR pattern route: net degree " << degree << " exceeds the pattern-router "
+                  << "limit of " << MAX_DEGREE << "; declining GGR" << std::endl;
+        return -1;
+    }
+    // Heap, not a stack VLA.
+    std::vector<int> x(static_cast<size_t>(degree) * 4), y(static_cast<size_t>(degree) * 4);
     for (auto e : loc2Pins) x[cur] = e.first / N, y[cur] = e.first % N, cur++;
 
-    Tree flutetree = flute(degree, x, y, 3);
+    Tree flutetree = flute(degree, x.data(), y.data(), 3);
     // count += clock() - startTimer;
     robin_hood::unordered_map<int, int> loc2node, node2loc;
     std::set<int> locations;
@@ -442,8 +461,22 @@ int prepare(double &count,
                 printf("(%d %d) ", node2loc[j] / N, node2loc[j] % N);
             }
             std::cout << std::endl;
-            exit(-1);
+            // A malformed FLUTE result is a router defect, not a reason to kill
+            // the embedded host: decline and let the caller fall back.
+            std::cerr << "GGR pattern route: malformed FLUTE result; declining GGR" << std::endl;
+            return -1;
         }
+    }
+    // Exact preflight: this net writes 2 + 6*node_cnt ints into `points` and
+    // node_cnt ints into `gbpoints`. Check BOTH before the first write --
+    // previously the overflow was only reported after the buffers were already
+    // written past (AUD-A33m-001).
+    const long long need_points = 2LL + 6LL * node_cnt;
+    if (need_points > pointsCapacity || (long long)node_cnt > gbpointsCapacity) {
+        std::cerr << "GGR pattern route: net needs " << need_points << " point entries and "
+                  << node_cnt << " gbpoint entries but only " << pointsCapacity << " / "
+                  << gbpointsCapacity << " remain; declining GGR" << std::endl;
+        return -1;
     }
     std::vector<int> vis(node_cnt, 0);
     points[0] = routesOffset;
