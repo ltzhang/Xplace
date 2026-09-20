@@ -905,6 +905,25 @@ void GRDatabase::setupGrNets() {
                         bestIndex = index;
                     }
                 }
+                if (bestIndex < 0) {
+                    // The pin produced no access point: none of its shapes landed on the routing
+                    // grid, or -- the reachable case -- it has no shape at all. An IO pin declared
+                    // with neither LAYER/RECT geometry nor a placement is exactly that: a synthesis
+                    // DEF hands the router its boundary before pin placement has run. Reading
+                    // accessPoints[-1] here is out of bounds, so ANY net carrying such a pin used to
+                    // segfault the router the first time the boundary was connected at all.
+                    // Report it and leave the pin out of this net's routing pins: the net still
+                    // routes over the pins that do have a location, and a net left with none is
+                    // marked no-route below rather than routed to a fabricated point.
+                    logger.warning(
+                        "no routable access point for netId: %d netName: %s net_pinId: %d pinName: %s"
+                        " (no pin geometry on the routing grid); omitted from the net's routing pins",
+                        netId,
+                        rawdbNet->name.c_str(),
+                        static_cast<int>(pinIdx),
+                        net_pin->type != nullptr ? net_pin->type->name().c_str() : "<null>");
+                    continue;
+                }
                 const auto [selected_l, selected_x, selected_y] = accessPoints[bestIndex];
                 const utils::PointT<int> selectedPoint(selected_x, selected_y);
                 const uint64_t hash = selectedPoint.x * ySize + selectedPoint.y;
@@ -936,6 +955,12 @@ void GRDatabase::setupGrNets() {
                 }
                 grPin2GpdbPins[grNetPinId] = std::move(accessPoint2pinIds[hash]);
                 grNetPinId++;
+            }
+            // Every pin was omitted above, so the min/max sweep never ran and the box is still
+            // inverted (xmin = nMaxGrid-1 > xmax = 0). Degenerate it rather than publish a box no
+            // consumer can interpret; the net is marked no-route immediately below.
+            if (selectedAccessPoints.empty()) {
+                xmin = ymin = xmax = ymax = 0;
             }
             grNets[netId].setBoundingBox(xmin, ymin, xmax, ymax);
             grNets[netId].setPins(grNetPins);

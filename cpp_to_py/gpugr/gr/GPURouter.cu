@@ -1130,6 +1130,7 @@ bool GPURouter::setToNets(std::vector<GrNet> &nets, const std::vector<int> *rout
     int *routesCPU = routesCPUBuf.data();
     int mx = 0;
     int num_net_use_too_many_route = 0;
+    int num_net_no_route = 0;
     for(size_t netId = 0; netId < nets.size(); netId++) {
         std::vector<int> wires, vias;
         const int span = routesOffsetCPU[netId + 1] - routesOffsetCPU[netId];
@@ -1147,7 +1148,17 @@ bool GPURouter::setToNets(std::vector<GrNet> &nets, const std::vector<int> *rout
             return false;
         }
         const int count = routesSub[0];
-        // The count includes itself, then (location, length) pairs, so it is odd
+        // 0 is the untouched value: `routes` is cudaMemset to zero and traceBack writes a count of
+        // at least 1 for every net it routes, so a net the router deliberately LEFT unrouted (one
+        // routing pin, or none after a pin with no access point was omitted) reports 0 and has
+        // nothing to read. Rejecting the whole read-back for it declined a route that was fine
+        // everywhere else; reading nothing is what the guard below exists to guarantee, so this is
+        // the safe case, not the unsafe one. Counted and reported once at the end.
+        if (count == 0) {
+            ++num_net_no_route;
+            continue;
+        }
+        // Otherwise the count includes itself, then (location, length) pairs, so it is odd
         // and cannot exceed the net's own span.
         if (count < 1 || count > span || (count % 2) == 0) {
             std::cerr << "ERROR: GGR net " << netId << " reports " << count
@@ -1172,6 +1183,9 @@ bool GPURouter::setToNets(std::vector<GrNet> &nets, const std::vector<int> *rout
         //nets[netId].useExtraVias();
     };
     logger.info("max routes[0] = %d", mx);
+    if (num_net_no_route > 0)
+        logger.info("%d net(s) came back with no route (nothing for the router to connect)",
+                    num_net_no_route);
     (void)num_net_use_too_many_route;
     return true;
 }
