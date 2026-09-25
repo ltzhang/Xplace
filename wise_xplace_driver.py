@@ -208,7 +208,11 @@ def place(lef_paths, in_def, out_def, util, site="", seed=0, deterministic=True,
                         for line in nf:
                             parts = line.split()
                             if len(parts) == 2 and parts[0].startswith("n"):
-                                net_len[int(parts[0][1:])] = float(parts[1])
+                                # "n<index>" or "n<index>_<bit>" (one bit of a word-level net, e.g.
+                                # a macro's wide pin): the bit form folds onto the word net, whose
+                                # routed length is the sum of its bits'.
+                                idx = int(parts[0][1:].split("_", 1)[0])
+                                net_len[idx] = net_len.get(idx, 0.0) + float(parts[1])
                 if net_len:
                     result["net_len"] = net_len
             except (OSError, ValueError):
