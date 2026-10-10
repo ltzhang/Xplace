@@ -199,20 +199,17 @@ def place(lef_paths, in_def, out_def, util, site="", seed=0, deterministic=True,
                     pass
         if route:
             # Per-net routed wirelength (DBU) exported by run_gr_and_fft next to the guide, for
-            # route-accurate RC readback. DEF nets are named "n<WiseDB net index>"; return integer
-            # WiseDB net-index keys so C++ never re-keys through driver-pin names.
+            # route-accurate RC readback, keyed by the DEF net name exactly as the input DEF spells
+            # it. The caller resolves names through its own table of the DEF it wrote; nothing here
+            # parses a name.
             try:
                 net_len = {}
                 for nlp in glob.glob(os.path.join(outdir, "wise", "output", "*wise_top*.netlen")):
                     with open(nlp) as nf:
                         for line in nf:
                             parts = line.split()
-                            if len(parts) == 2 and parts[0].startswith("n"):
-                                # "n<index>" or "n<index>_<bit>" (one bit of a word-level net, e.g.
-                                # a macro's wide pin): the bit form folds onto the word net, whose
-                                # routed length is the sum of its bits'.
-                                idx = int(parts[0][1:].split("_", 1)[0])
-                                net_len[idx] = net_len.get(idx, 0.0) + float(parts[1])
+                            if len(parts) == 2:
+                                net_len[parts[0]] = net_len.get(parts[0], 0.0) + float(parts[1])
                 if net_len:
                     result["net_len"] = net_len
             except (OSError, ValueError):
