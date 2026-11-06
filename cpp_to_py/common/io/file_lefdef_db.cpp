@@ -416,7 +416,7 @@ bool Database::writeComponents(std::ofstream& ofs) {
 #else
         std::ofstream& oss = ofs;
 #endif
-        oss << "   - " << cell->name() << " " << cell->ctype()->name << std::endl;
+        oss << "   - " << cell->defName() << " " << cell->ctype()->name << std::endl;
         // ofs << "   - " << cell->name() << " " << cell->ctype()->name <<
         // std::endl;
         if (cell->fixed()) {
@@ -1580,6 +1580,7 @@ int readDefComponent(defrCallbackType_e c, defiComponent* co, defiUserData ud) {
     string cellName(co->id());
     cellName = validate_token(cellName);
     Cell* cell = db->addCell(cellName, celltype);
+    cell->defName(co->id());
 
     if (co->isUnplaced()) {
         cell->fixed(false);

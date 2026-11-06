@@ -98,6 +98,7 @@ public:
 class Cell {
 private:
     string _name = "";
+    string _defName = "";
     int _spaceL = 0;
     int _spaceR = 0;
     int _spaceB = 0;
@@ -120,6 +121,12 @@ public:
     ~Cell();
 
     const std::string& name() const { return _name; }
+    // The name exactly as the DEF spelled it, escapes included. `name()` has every backslash
+    // removed (validate_token), so writing it back turns `a\/b` into `a/b` while the nets,
+    // which the DEF writer copies verbatim, still say `a\/b`: the written DEF then names
+    // components its own nets do not. Empty for a cell that did not come from a DEF.
+    const std::string& defName() const { return _defName.empty() ? _name : _defName; }
+    void defName(const std::string& raw) { _defName = raw; }
     Pin* pin(const std::string& name) const;
     Pin* pin(unsigned i) const { return _pins[i]; }
     std::vector<Pin*> pins() { return _pins; }
