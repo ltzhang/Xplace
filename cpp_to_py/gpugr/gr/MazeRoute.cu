@@ -14,7 +14,7 @@ __global__ void Init(int *map, int *prev) {
     prev[blockIdx.x * blockDim.x + threadIdx.x] = blockIdx.x * blockDim.x + threadIdx.x;
 }
 __global__ void MinAll(int *x, int *y, int *prev, int LAYER, int X, int Y) {
-    int delta = X * Y, idx = blockIdx.x * Y + threadIdx.x, p[10];
+    int delta = X * Y, idx = blockIdx.x * Y + threadIdx.x, p[kMazeMaxLayers];
     for (int i = 0; i < LAYER; i++) p[i] = i;
     for (int i = 1; i < LAYER; i++) {
         if (x[idx + delta * i] > x[idx + delta * (i - 1)] + y[idx + delta * (i - 1)])
@@ -453,6 +453,7 @@ __global__ void Path(int *map,
                      int N,
                      int DIRECTION,
                      int SCALE) {
+    mark[0] = 0;
     int minDist = INF, p = -1, lef = -1, rig = -1, pinId = -1, fgPin = -1;
     for (int i = 0, cur = 1; i < pins[0]; i++) {
         if (i && routedPin[i] == 0)
@@ -484,7 +485,6 @@ __global__ void Path(int *map,
     }
     if (routedPin[pinId] == 0 && minDist == map[p]) {
         routedPin[pinId] = 1;
-        mark[0] = 0;
         mark[++mark[0]] = fgPin;
         mark[++mark[0]] = lef;
         mark[++mark[0]] = rig;
@@ -492,6 +492,12 @@ __global__ void Path(int *map,
         // printf("FG pin: %d %d %d\n", fgPin / N / N, fgPin / N % N, fgPin % N);
         // printf("%d ---->  %d\n", p, prev[p]);
         while (map[p] > 0) {
+            const int next = prev[p];
+            if (mark[0] >= kMazeMarkStride - 1 || next < 0 || next >= LAYER * X * Y ||
+                next == p || map[next] > map[p]) {
+                mark[0] = 0;
+                return;
+            }
             int layer = p / X / Y, x = p / Y % X, y = p % Y, _layer = prev[p] / X / Y, _x = prev[p] / Y % X,
                 _y = prev[p] % Y, temp = prev[p];
             /*for(int i = min(_layer, layer); i <= max(_layer, layer); i++)
@@ -605,6 +611,13 @@ __global__ void routeFG(int64_t *costSum,
                         int Y,
                         int N,
                         int DIRECTION) {
+    routes += pins[-1];
+    if (routes[0] < 0) return;  // A previous branch already rejected this replacement.
+    if (mark[0] < 4) {
+        if (threadIdx.x == 0) routes[0] = -routes[0] - 1;
+        return;
+    }
+    const int routeCapacity = pins[kMazeRouteCapacitySlot - 1];
     extern __shared__ int shared[];
     int *localDist = shared, *localPrev = localDist + LAYER * SCALE * SCALE,
         *localWireCost = localPrev + LAYER * SCALE * SCALE, *localViaCost = localWireCost + LAYER * SCALE * SCALE;
@@ -821,16 +834,36 @@ __global__ void routeFG(int64_t *costSum,
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        routes += pins[-1];
         int p = mark[1];
+        if (dist[p] >= kFineMazeUnreachable) {
+            // The coarse choice picks a tile and layer. Another access on
+            // the same pin may be reachable in the refined search.
+            for (int i = mark[2]; i <= mark[3]; ++i)
+                if (dist[pins[i]] < dist[p]) p = pins[i];
+        }
         while (dist[p] > 0) {
-            int pp = prev[p];
+            const int pp = prev[p];
+            if (dist[p] >= kFineMazeUnreachable || pp < 0 || pp >= LAYER * N * N ||
+                pp == p || dist[pp] > dist[p] || routes[0] > routeCapacity - 2) {
+                // Keep the partial count for demand rollback. Neither this
+                // path nor the other accesses become new source states.
+                routes[0] = -routes[0] - 1;
+                return;
+            }
+            const int layer = p / N / N, prevLayer = pp / N / N;
+            const bool via = layer != prevLayer;
+            if (via ? (abs(layer - prevLayer) != 1 || p % N != pp / N % N ||
+                       p / N % N != pp % N)
+                    : p / N != pp / N) {
+                routes[0] = -routes[0] - 1;
+                return;
+            }
             prev[p] = p;
             dist[p] = 0;
             int minp = min(p, pp), maxp = max(p, pp);
             // if(routes[0] >= 999)
             //     printf("ERROR!!!\n");
-            if (p / N / N != pp / N / N)
+            if (via)
                 routes[routes[0]++] = minp, routes[routes[0]++] = -1, atomicAdd(vias + minp, 1);
             else {
                 // test<<<1, maxp - minp>>> (minp, pp - minp, wires, prev, dist);
@@ -856,7 +889,6 @@ __global__ void routeFG(int64_t *costSum,
         // printf(" END\n");
         for (int i = mark[2]; i <= mark[3]; i++) dist[pins[i]] = 0, prev[pins[i]] = pins[i];
     }
-    __syncthreads();
     /*for(int t = 1; t < routes[0]; t += 2) if(routes[t + 1] != -1)
         for(int i = routes[t] + threadIdx.x; i < routes[t] + routes[t + 1]; i += blockDim.x)
             atomicAdd(wires + i, 1);*/
@@ -926,7 +958,12 @@ bool GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, in
     //        during terminating the Python program
     constexpr bool use_tf = false;
     int *map = cudaMap, *prev = cudaPrev, *mark = markMap, *routedPin = cudaRoutedPin;
-    dim3 blockLR(X, LAYER / 2), blockUD(Y, LAYER / 2);
+    const int firstLR = 1 + (DIRECTION == 1);
+    const int firstUD = 1 + (DIRECTION == 0);
+    // Layer zero carries no wire sweeps. Each grid spans only the routing
+    // layers of its orientation so it cannot address the next net's map.
+    const dim3 blockLR(X, (LAYER - firstLR + 1) / 2);
+    const dim3 blockUD(Y, (LAYER - firstUD + 1) / 2);
     if (use_tf) {
         std::vector<tf::cudaScopedPerThreadStream> streams(batchSize);
         const int LOG = 1;
@@ -950,8 +987,8 @@ bool GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, in
                             //    minall[iter * MAX_TURN_NUM + turn].succeed(fgroute[iter - 1]);
                             else
                                 minall[iter * MAX_TURN_NUM + turn].succeed(setInfinity);
-                            sweeplr[iter * MAX_TURN_NUM + turn] = flow[i * LOG + d].kernel(blockLR, (Y + 1) / 2, 4 * Y * sizeof(int), sweepLR, costL, costR, map + i * LAYER * X * Y, prev + i * LAYER * X * Y, 1 + (DIRECTION == 1), X, Y).succeed(minall[iter * MAX_TURN_NUM + turn]);
-                            sweepud[iter * MAX_TURN_NUM + turn] = flow[i * LOG + d].kernel(blockUD, (X + 1) / 2, 4 * X * sizeof(int), sweepUD, costL, costR, map + i * LAYER * X * Y, prev + i * LAYER * X * Y, 1 + (DIRECTION == 0), X, Y).succeed(minall[iter * MAX_TURN_NUM + turn]);
+                            sweeplr[iter * MAX_TURN_NUM + turn] = flow[i * LOG + d].kernel(blockLR, (Y + 1) / 2, 4 * Y * sizeof(int), sweepLR, costL, costR, map + i * LAYER * X * Y, prev + i * LAYER * X * Y, firstLR, X, Y).succeed(minall[iter * MAX_TURN_NUM + turn]);
+                            sweepud[iter * MAX_TURN_NUM + turn] = flow[i * LOG + d].kernel(blockUD, (X + 1) / 2, 4 * X * sizeof(int), sweepUD, costL, costR, map + i * LAYER * X * Y, prev + i * LAYER * X * Y, firstUD, X, Y).succeed(minall[iter * MAX_TURN_NUM + turn]);
                         }        
                         path[iter] = flow[i * LOG + d].kernel(1, 1, 0, Path, map + i * LAYER * X * Y, pins + i * MAX_PIN_SIZE_PER_NET + 1, routedPin + i * MAX_PIN_NUM, prev + i * LAYER * X * Y, mark + i * MAX_PIN_NUM * 10, LAYER, X, Y, N, DIRECTION, SCALE).name("path" + std::to_string(d)).succeed(sweeplr[(iter + 1) * MAX_TURN_NUM - 1]).succeed(sweepud[(iter + 1) * MAX_TURN_NUM - 1]);
                         fgroute[iter] = flow[i * LOG + d].kernel(1, SCALE * SCALE, 4 * LAYER * SCALE * SCALE * sizeof(int), routeFG, costSum, pins + i * MAX_PIN_SIZE_PER_NET + 1, mark + i * MAX_PIN_NUM * 10, dist + i * LAYER * N * N, fgprev + i * LAYER * N * N, wireCost, viaCost, wires, vias, routes, LAYER, SCALE, X, Y, N, DIRECTION).name("fgroute" + std::to_string(d)).succeed(path[iter]);
@@ -984,7 +1021,7 @@ bool GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, in
             //exit(0);
             map += LAYER * X * Y;
             prev += LAYER * X * Y;
-            mark += MAX_PIN_NUM * 10;
+            mark += kMazeMarkStride;
             routedPin += MAX_PIN_NUM;
             pins += MAX_PIN_SIZE_PER_NET;
             dist += LAYER * N * N;
@@ -1007,8 +1044,10 @@ bool GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, in
 
                 for(int turn = MAX_TURN_NUM; turn >= 1; turn--) {
                     MinAll<<<X, Y, 0, streams[net]>>> (map, via, prev, LAYER, X, Y);
-                    sweepLR<<<blockLR, Y, 4 * Y * sizeof(int), streams[net]>>> (costL, costR, map, prev, 1 + (DIRECTION == 1), X, Y);
-                    sweepUD<<<blockUD, X, 4 * X * sizeof(int), streams[net]>>> (costL, costR, map, prev, 1 + (DIRECTION == 0), X, Y);
+                    if (blockLR.y != 0)
+                        sweepLR<<<blockLR, Y, 4 * Y * sizeof(int), streams[net]>>>(costL, costR, map, prev, firstLR, X, Y);
+                    if (blockUD.y != 0)
+                        sweepUD<<<blockUD, X, 4 * X * sizeof(int), streams[net]>>>(costL, costR, map, prev, firstUD, X, Y);
                 }
                 Path<<<1, 1, 0, streams[net]>>> (map, pins + 1, routedPin, prev, mark, LAYER, X, Y, N, DIRECTION, SCALE);
                 routeFG<<<1, SCALE * SCALE, 4 * LAYER * SCALE * SCALE * sizeof(int), streams[net]>>> (costSum, pins + 1, mark, dist, fgprev, wireCost, viaCost, wires, vias, routes, LAYER, SCALE, X, Y, N, DIRECTION);
@@ -1018,7 +1057,7 @@ bool GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, in
             //exit(0);
             map += LAYER * X * Y;
             prev += LAYER * X * Y;
-            mark += MAX_PIN_NUM * 10;
+            mark += kMazeMarkStride;
             routedPin += MAX_PIN_NUM;
             pins += MAX_PIN_SIZE_PER_NET;
             dist += LAYER * N * N;
@@ -1046,14 +1085,18 @@ bool GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, in
 // failure leaves endGPU()'s unconditional cudaFree calls safe and the caller
 // can decline GGR rather than proceed on null device memory.
 bool GPUMazeRouter::startGPU(int device_id, int layer, int x, int y) {
-    cudaSetDevice(device_id);
+    markMap = cost = via = costL = costR = reset = cudaMap = cudaRoutedPin = cudaPrev = nullptr;
+    if (layer < 1 || layer > kMazeMaxLayers) {
+        std::cerr << "GGR maze route: unsupported layer count " << layer << std::endl;
+        return false;
+    }
+    if (cudaSetDevice(device_id) != cudaSuccess) return false;
     LAYER = layer;
     X = x;
     Y = y;
     NX = NY = 1;
     while (NX <= X) NX <<= 1;
     while (NY <= Y) NY <<= 1;
-    markMap = cost = via = costL = costR = reset = cudaMap = cudaRoutedPin = cudaPrev = nullptr;
 
 #define MR_CK(call)                                                                            \
     do {                                                                                       \
@@ -1069,7 +1112,7 @@ bool GPUMazeRouter::startGPU(int device_id, int layer, int x, int y) {
     // int64 arithmetic: MAX_NUM_NET * LAYER * X * Y overflows int32 on a large die.
     const int64_t grid = (int64_t)LAYER * X * Y;
     const int64_t batched = (int64_t)MAX_NUM_NET * grid;
-    MR_CK(cudaMalloc(&markMap, (int64_t)MAX_PIN_NUM * MAX_NUM_NET * 10 * sizeof(int)));
+    MR_CK(cudaMalloc(&markMap, (int64_t)kMazeMarkStride * MAX_NUM_NET * sizeof(int)));
     MR_CK(cudaMalloc(&cost, grid * sizeof(int)));
     MR_CK(cudaMalloc(&via, grid * sizeof(int)));
     MR_CK(cudaMalloc(&costL, grid * sizeof(int)));

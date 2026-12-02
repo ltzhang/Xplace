@@ -1,6 +1,8 @@
 #include "GPURouter.h"
 #include "InCellUsage.cuh"
 #include <cstdio>
+#include <limits>
+#include <memory>
 
 namespace gr {
 
@@ -42,7 +44,6 @@ static constexpr int kPointsCapacity = 20000000;
 static constexpr int kGbPointsCapacity = 10000000;
 
 bool GPURouter::initialize(int device_id, int layer, int x, int y, int N_, int cgxsize_, int cgysize_, int direction, int csrn_scale) {
-    if (!gpuMR.startGPU(device_id, layer, cgxsize_, cgysize_)) return false;
     DEVICE_ID = device_id;
     DIRECTION = direction;
     COARSENING_SCALE = csrn_scale;
@@ -61,6 +62,7 @@ bool GPURouter::initialize(int device_id, int layer, int x, int y, int N_, int c
     costSum = nullptr;
     layerOvflTotal = layerOvflMax = nullptr;
     edgeOvflCounters = nullptr;
+    if (!gpuMR.startGPU(device_id, layer, cgxsize_, cgysize_)) return false;
     // Macro-aware GGR: large hard macros force a big die -> large gcell grid, so the per-batch dist/prev
     // arrays sized (MAX_BATCH_SIZE+6)*gridGraphSize can exceed INT_MAX. gridGraphSize itself (LAYER*N*N,
     // ~36M at N<=2000) fits int32, but the batch-scaled products below overflow int32 BEFORE the sizeof
@@ -254,7 +256,7 @@ __global__ void calculateCoarseVia(float *cell_resource, int *coarseVia, int *wi
 __global__ void initMap(dtype *dist, int *prev, int total, int64_t count) {
     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if(idx < count) {
-        dist[idx] = INF;
+        dist[idx] = kFineMazeUnreachable;
         prev[idx] = idx % total;
         //for(int i = 0; i < N; i++)
         //    dist[idx + i * total] = INF, prev[idx + i * total] = idx;
@@ -478,30 +480,46 @@ __global__ void markOverflowNets(int *isOverflowVia, int *isOverflowWire, int *i
 
 // Rebuild the wire/via demand grids from a route array. Segment encoding matches setToNets exactly:
 // length > 0 is a wire run, -1 is a via, anything else is not a segment.
-__global__ void commit(int *routes, int *routesOffset, int *wires, int *vias, int NET_NUM) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if(idx >= NET_NUM) return;
-    routes += routesOffset[idx];
-    for(int i = 1; i < routes[0]; i += 2) {
-        if(routes[i + 1] > 0) {
-            for(int j = 0; j < routes[i + 1]; j++)
-                atomicAdd(wires + routes[i] + j, 1);
-        } else if(routes[i + 1] == -1) {
-            atomicAdd(vias + routes[i], 1);
+__device__ void adjustRouteDemand(const int *route, int count, int *wires, int *vias, int delta) {
+    for (int i = 1; i < count; i += 2) {
+        if (route[i + 1] > 0) {
+            for (int j = 0; j < route[i + 1]; ++j)
+                atomicAdd(wires + route[i] + j, delta);
+        } else if (route[i + 1] == -1) {
+            atomicAdd(vias + route[i], delta);
         }
     }
+}
+
+__global__ void commit(int *routes, int *routesOffset, int *wires, int *vias, int NET_NUM) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= NET_NUM) return;
+    const int *route = routes + routesOffset[idx];
+    adjustRouteDemand(route, route[0], wires, vias, 1);
 }
 
 __global__ void ripupOverflowNets(int *isOverflowNet, int *routes, int *routesOffset, int *wires, int *vias, int NET_NUM) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= NET_NUM || isOverflowNet[idx] == 0) return;
     routes += routesOffset[idx];
-    for(int i = 1; i < routes[0]; i += 2) if(routes[i + 1] > 0) {
-        for(int j = 0; j < routes[i + 1]; j++)
-            atomicAdd(wires + routes[i] + j, -1);
-    } else
-        atomicAdd(vias + routes[i], -1);
+    adjustRouteDemand(routes, routes[0], wires, vias, -1);
     routes[0] = 1;
+}
+
+__global__ void restoreFailedMazeRoutes(const int *packedPins, int batchSize, int *routes,
+                                        const int *previousRoutes, int *wires, int *vias,
+                                        int *failedCount) {
+    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= batchSize) return;
+    const int offset = packedPins[slot * kMazePinStride];
+    int *route = routes + offset;
+    if (route[0] >= -1) return;
+    adjustRouteDemand(route, -route[0] - 1, wires, vias, -1);
+    const int *previous = previousRoutes + offset;
+    adjustRouteDemand(previous, previous[0], wires, vias, 1);
+    route[0] = previous[0];
+    for (int i = 1; i < previous[0]; ++i) route[i] = previous[i];
+    atomicAdd(failedCount, 1);
 }
 
 __global__ void getWires(int N, int LAYER, int *wires, int *ids) {
@@ -658,10 +676,19 @@ bool GPURouter::route(std::vector<GrNet> &nets, int iter) {
     double prtime = 0, prpreparetime = 0, batchgentime = 0, timer2 = 0;
 
     std::vector<int> netsToRoute;
+    std::unique_ptr<int, decltype(&cudaFree)> previousRoutes(nullptr, cudaFree);
+    int *failedCount = nullptr;
     if(iter > 0) {
         logger.info("Maze Routing...");
+        const std::size_t routeCount = routesOffsetCPU[NET_NUM];
+        int *snapshot = nullptr;
+        GGR_CK(cudaMallocManaged(&snapshot, (routeCount + 1) * sizeof(int)));
+        previousRoutes.reset(snapshot);
+        GGR_CK(cudaMemcpy(snapshot, routes, routeCount * sizeof(int), cudaMemcpyDefault));
+        failedCount = snapshot + routeCount;
+        GGR_CK(cudaMemset(failedCount, 0, sizeof(int)));
         ripupOverflowNets<<<BLOCK_NUMBER(NET_NUM), BLOCK_SIZE>>> (isOverflowNet, routes, routesOffset, wires, vias, NET_NUM);
-        cudaDeviceSynchronize();
+        GGR_CK(cudaDeviceSynchronize());
         for(size_t netId = 0; netId < nets.size(); netId++) 
             if(isOverflowNet[netId] && !nets[netId].noroute) {
                 netsToRoute.emplace_back(netId);
@@ -938,22 +965,27 @@ bool GPURouter::route(std::vector<GrNet> &nets, int iter) {
             int pin10 = 0;
             for(int i = 0; i < batchSize; i++) {
                 int netId = netsToRoute[startpos + i], cur = 0, *pins = allpins + i * MAX_PIN_SIZE_PER_NET;
-                auto& vec = nets[netId].getPins();
+                const auto& vec = nets[netId].getPins();
+                if (vec.size() > static_cast<std::size_t>(gpuMR.MAX_PIN_NUM)) {
+                    logger.error("GGR maze route: net %d exceeds the pin budget", netId);
+                    return false;
+                }
                 pins[cur++] = routesOffsetCPU[netId];
                 pins[cur++] = vec.size();
+                pins[kMazeRouteCapacitySlot] = routesOffsetCPU[netId + 1] - routesOffsetCPU[netId];
                 sumofpins += vec.size();
                 if(vec.size() <= 10) pin10++;
-                for(auto a : vec) {
+                for(const auto& a : vec) {
+                    if (a.size() >= static_cast<std::size_t>(kMazeRouteCapacitySlot - cur)) {
+                        logger.error("GGR maze route: net %d exceeds the access-point budget", netId);
+                        return false;
+                    }
                     pins[cur++] = a.size();
                     for(auto b : a) {
                         pins[cur++] = b;
                         //if(b / N / N >= 5)
                             //std::cerr << "upper lower pins exist. " << b / N / N << std::endl;
                     }
-                }
-                if(cur >= MAX_PIN_SIZE_PER_NET) {
-                    std::cerr << "ERROR: NOT ENOUGH FOR PINS cur: " << cur << " MAX_PIN_SIZE_PER_NET: " << MAX_PIN_SIZE_PER_NET << std::endl;
-                    exit(-1);
                 }
             }
             //printf("%d / %d = %.2lf\n", pin10, batchSize, pin10 * 1.0 / batchSize);
@@ -964,7 +996,9 @@ bool GPURouter::route(std::vector<GrNet> &nets, int iter) {
             setStartCells<<<batchSize, 1>>> (dist, allpins, MAX_PIN_SIZE_PER_NET, N * N * LAYER);
             double t = clock();
             if (!gpuMR.getResults(costtime, costSum, allpins, dist, prev, cost, viaCost, wires, vias, routes, N, COARSENING_SCALE, DIRECTION, batchSize, netsToRoute[startpos])) return false;
-            cudaDeviceSynchronize();
+            restoreFailedMazeRoutes<<<BLOCK_NUMBER(batchSize), BLOCK_SIZE>>>(
+                allpins, batchSize, routes, previousRoutes.get(), wires, vias, failedCount);
+            GGR_CK(cudaDeviceSynchronize());
             mrtime += (clock() - t) * 1.0 / CLOCKS_PER_SEC;
         }
         //std::cerr << "pins: " << sumofpins << ' ' << 1.0 * sumofpins / netsToRoute.size() << std::endl;
@@ -976,6 +1010,7 @@ bool GPURouter::route(std::vector<GrNet> &nets, int iter) {
     } else {
         logger.info("INFO: MR Func time %.4f", mrtime);
         logger.info("INFO: MR Cost calc time %.4f", costtime / CLOCKS_PER_SEC);
+        logger.info("GGR maze reroute kept the prior route for %d failed replacements", *failedCount);
     }
     //output<<<1, 1>>> (wires, vias, LAYER, X, Y, N, DIRECTION);
     
@@ -1062,7 +1097,13 @@ bool GPURouter::setFromNets(std::vector<GrNet> &nets, int numPlPin_) {
     routesOffsetCPU = new int[NET_NUM + 1];
     routesOffsetCPU[0] = 0;
     for(int i = 0; i < NET_NUM; i++) {
-        pinNumCPU[i] = nets[i].getPins().size();
+        const auto count = nets[i].getPins().size();
+        const auto remaining = std::numeric_limits<int>::max() - routesOffsetCPU[i];
+        if (count > static_cast<std::size_t>(remaining / MAX_ROUTE_LEN_PER_PIN)) {
+            logger.error("GGR route offsets exceed the supported integer range at net %d", i);
+            return false;
+        }
+        pinNumCPU[i] = static_cast<int>(count);
         routesOffsetCPU[i + 1] = pinNumCPU[i] * MAX_ROUTE_LEN_PER_PIN + routesOffsetCPU[i];
     }
     GGR_CK(cudaMallocManaged(&isOverflowNet, NET_NUM * sizeof(int)));

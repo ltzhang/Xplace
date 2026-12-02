@@ -176,7 +176,7 @@ private:
     // [0] = over-capacity edges, [1] = edges with capacity, [2] = wire-only over-capacity edges
     unsigned long long *edgeOvflCounters = nullptr;
 
-    const int MAX_BATCH_SIZE = 100, MAX_PIN_SIZE_PER_NET = 500000;
+    const int MAX_BATCH_SIZE = 100, MAX_PIN_SIZE_PER_NET = kMazePinStride;
 
     std::vector<std::vector<short>> vis, visLL, visRR;
 };

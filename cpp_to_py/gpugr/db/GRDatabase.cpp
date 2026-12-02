@@ -1,6 +1,8 @@
 #include "GRDatabase.h"
 
+#include <array>
 #include <cstdio>
+#include <set>
 #include <vector>
 
 #include "common/db/BsRouteInfo.h"
@@ -1125,6 +1127,10 @@ bool GRDatabase::writeGuides(std::string outputFile) {
     }
 
     char temp[24];
+    // Wires, vias and pin access can all emit the same box. A per-net
+    // limit bounds scratch space even when one net has many access points.
+    constexpr size_t kRememberedBoxesPerNet = 8192;
+    std::set<std::array<int, 5>> emittedBoxes;
     auto number = [&](int num) {
         // 4 coordinates plus separators fit inside the per-guide reservation
         // made by singleGuide(); this only writes digits.
@@ -1147,6 +1153,12 @@ bool GRDatabase::writeGuides(std::string outputFile) {
                          "declining guide output",
                          layer, rlayerNames.size());
             return false;
+        }
+        const std::array<int, 5> box{xmin, xmax, ymin, ymax, layer};
+        if (emittedBoxes.size() < kRememberedBoxesPerNet) {
+            if (!emittedBoxes.insert(box).second) return true;
+        } else if (emittedBoxes.find(box) != emittedBoxes.end()) {
+            return true;
         }
         // 4 numbers (<= 12 chars each) + 4 separators + the layer name + '\n'.
         if (!reserve(4 * 12 + 4 + maxLayerName + 1)) return false;
@@ -1208,6 +1220,7 @@ bool GRDatabase::writeGuides(std::string outputFile) {
 
     bool ok = true;
     for (size_t netId = 0; netId < grNets.size() && ok; netId++) {
+        emittedBoxes.clear();
         int rawdbNetId = gpdb.getNets()[netId].getOriDBId();
         const std::string& netName = rawdb.nets[rawdbNetId]->name;
         if (!reserve(netName.size() + 3)) {
